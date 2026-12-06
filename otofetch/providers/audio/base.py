@@ -3,6 +3,7 @@ Base audio provider module.
 """
 
 import logging
+import math
 import re
 import shlex
 from typing import Any, Dict, List, Optional, Tuple
@@ -20,7 +21,13 @@ from otofetch.utils.formatter import (
 )
 from otofetch.utils.matching import get_best_matches, order_results
 
-__all__ = ["AudioProviderError", "AudioProvider", "ISRC_REGEX", "YTDLLogger"]
+__all__ = [
+    "AudioProviderError",
+    "AudioProvider",
+    "ISRC_REGEX",
+    "YTDLLogger",
+    "add_views_bonus",
+]
 
 logger = logging.getLogger(__name__)
 
@@ -65,6 +72,41 @@ class YTDLLogger:
 
 
 ISRC_REGEX = re.compile(r"^[A-Z]{2}-?\w{3}-?\d{2}-?\d{5}$")
+
+# Results scoring below this are never downloaded
+MIN_MATCH_SCORE = 50.0
+
+# Once a result scores this high, fallback search queries are skipped
+GOOD_MATCH_SCORE = 80.0
+
+# Maximum score bonus a result can get from its view/play count
+MAX_VIEWS_BONUS = 5.0
+
+
+def add_views_bonus(results: Dict[Result, float]) -> Dict[Result, float]:
+    """
+    Add a small bonus based on view count, so the most played of
+    similarly scored results comes first. Uses only views the provider
+    already returned (no extra requests).
+
+    ### Arguments
+    - results: results and their match scores
+
+    ### Returns
+    - results with the bonus added; only for ranking, so not capped at 100
+        (two perfect matches must still be separated by popularity)
+    """
+
+    max_views = max((r.views or 0 for r in results), default=0)
+    if max_views <= 1:
+        return dict(results)
+
+    log_max = math.log10(max_views + 1)
+    return {
+        result: score
+        + MAX_VIEWS_BONUS * math.log10((result.views or 0) + 1) / log_max
+        for result, score in results.items()
+    }
 
 
 class AudioProvider:
@@ -247,6 +289,16 @@ class AudioProvider:
 
         results: Dict[Result, float] = {}
         for query in candidate_queries:
+            # Fallback queries (cleaned title, title only, ...) pull in lots
+            # of unrelated uploads; only use them if nothing good was found yet
+            if results and max(results.values()) >= GOOD_MATCH_SCORE:
+                logger.debug(
+                    "[%s] Good match found, skipping fallback query %s",
+                    song.song_id,
+                    query,
+                )
+                break
+
             for options in self.GET_RESULTS_OPTS:
                 try:
                     search_results = self.get_results(query, **options)
@@ -282,11 +334,14 @@ class AudioProvider:
 
                 results.update(new_results)
 
-        # Sort all aggregated results by composite score
+        # Sort all aggregated results by composite score,
+        # using popularity to break near-ties (official uploads have far more
+        # plays than fan covers)
         if results:
-            sorted_res = sorted(results.items(), key=lambda x: x[1], reverse=True)
+            ranked = add_views_bonus(results)
+            sorted_res = sorted(ranked.items(), key=lambda x: x[1], reverse=True)
             for res, score in sorted_res:
-                if score >= 45.0 and res.url not in candidates:
+                if results[res] >= MIN_MATCH_SCORE and res.url not in candidates:
                     candidates.append(res.url)
 
         return candidates[:limit]

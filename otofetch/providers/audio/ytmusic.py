@@ -47,7 +47,9 @@ class YouTubeMusic(AudioProvider):
         Create a YTMusic API client.
         """
 
-        return YTMusic(language="de")
+        # "de" breaks the "songs" filter in current ytmusicapi (returns nothing),
+        # leaving only fan-uploaded videos to match against
+        return YTMusic(language="en")
 
     def get_results(
         self, search_term: str, log_search_failures: bool = True, **kwargs

@@ -28,6 +28,9 @@ __all__ = [
     "based_sort",
     "check_common_word",
     "check_forbidden_words",
+    "album_in_result",
+    "artist_is_uploader",
+    "FORBIDDEN_WORD_PENALTY",
     "create_match_strings",
     "get_best_matches",
     "calc_main_artist_match",
@@ -42,22 +45,75 @@ __all__ = [
 
 logger = logging.getLogger(__name__)
 
+# Words/phrases that mark a result as an alternate or derivative version
+# (covers, AI voice/character covers, edits, karaoke, ...).
+# Matched against whole words of the slugified title, so "live" does not hit
+# "deliver" and "cover" does not hit "discover".
 FORBIDDEN_WORDS = [
-    "bassboosted",
+    # alternate official versions
     "remix",
     "remastered",
     "remaster",
-    "reverb",
-    "bassboost",
     "live",
     "acoustic",
-    "8daudio",
     "concert",
     "acapella",
-    "slowed",
+    "a cappella",
     "instrumental",
+    "karaoke",
+    "piano version",
+    "music box",
+    # covers and AI / character voices
     "cover",
+    "ai cover",
+    "ai version",
+    "ai voice",
+    "ai song",
+    "sings",
+    "sung by",
+    "singing",
+    "chipmunk",
+    "chipmunks",
+    "male version",
+    "female version",
+    "parody",
+    "tribute",
+    "fan made",
+    "fanmade",
+    "mmd",
+    "8 bit",
+    "8bit",
+    "mashup",
+    "reaction",
+    "react",
+    "tutorial",
+    # audio edits
+    "432hz",
+    "528hz",
+    "bassboosted",
+    "bass boosted",
+    "bassboost",
+    "bass boost",
+    "8d",
+    "8d audio",
+    "8daudio",
+    "nightcore",
+    "daycore",
+    "sped up",
+    "speed up",
+    "spedup",
+    "slowed",
+    "reverb",
+    "1 hour",
+    "10 hours",
 ]
+
+# Penalty applied to the name match for each forbidden word found
+FORBIDDEN_WORD_PENALTY = 25
+
+# Share of artist credit given when the artist only appears in the title
+# (not as the uploader/channel)
+TITLE_ONLY_ARTIST_CREDIT = 0.75
 
 
 def debug(song_id: str, result_id: str, message: str) -> None:
@@ -222,15 +278,78 @@ def check_forbidden_words(song: Song, result: Result) -> Tuple[bool, List[str]]:
     - True if forbidden word is present in result name, False otherwise
     """
 
-    song_name = slugify(song.name).replace("-", "")
-    to_check = slugify(result.name).replace("-", "")
+    # Words that are part of the song itself (name, album, artists) are allowed,
+    # e.g. "Live Forever", an album called "Unplugged Live", an artist "Nightcore"
+    allowed = f"-{slugify(' '.join([song.name, song.album_name or '', *song.artists]))}-"
+    to_check = f"-{slugify(result.name)}-"
 
     words = []
     for word in FORBIDDEN_WORDS:
-        if word in to_check and word not in song_name:
+        slug_word = f"-{slugify(word)}-"
+        if slug_word in to_check and slug_word not in allowed:
             words.append(word)
 
+    # Don't double count phrases that contain another found word
+    # ("8d audio" and "8d", "ai cover" and "cover")
+    words = [
+        word
+        for word in words
+        if not any(other != word and word in other for other in words)
+    ]
+
     return len(words) > 0, words
+
+
+def artist_is_uploader(song: Song, result: Result) -> bool:
+    """
+    Check if one of the song's artists is the uploader/channel of the result
+    (or one of its credited artists), not just mentioned in the title.
+
+    ### Arguments
+    - song: song to match
+    - result: result to match
+
+    ### Returns
+    - True if a song artist uploaded the result
+    """
+
+    uploader = slugify(
+        " ".join([result.author or "", *(result.artists or ())])
+    ).replace("-", "")
+
+    for artist in song.artists:
+        slug_artist = slugify(artist).replace("-", "")
+        if len(slug_artist) > 1 and slug_artist in uploader:
+            return True
+
+    return False
+
+
+def album_in_result(song: Song, result: Result) -> bool:
+    """
+    Check if the song's album name appears in the result's title or author.
+    Useful for OSTs/soundtracks uploaded by channels other than the artist.
+
+    ### Arguments
+    - song: song to match
+    - result: result to match
+
+    ### Returns
+    - True if the album name is present in the result
+    """
+
+    if not song.album_name:
+        return False
+
+    album_slug = slugify(re.sub(r"[\(\[].*?[\)\]]", "", song.album_name))
+    album_slug = album_slug.replace("-", "")
+
+    # Very short album names (or albums named like the song) are meaningless
+    if len(album_slug) < 4 or album_slug in slugify(song.name).replace("-", ""):
+        return False
+
+    res_text = slugify(f"{result.name} {result.album or ''} {result.author or ''}")
+    return album_slug in res_text.replace("-", "")
 
 
 def create_match_strings(
@@ -313,14 +432,19 @@ def calc_main_artist_match(song: Song, result: Result) -> float:
 
     # If result has no parsed artists (typical for standard YouTube videos), check in name and author
     if not result.artists:
-        res_text = slugify(f"{result.name} {result.author or ''}").replace("-", "")
+        author_text = slugify(result.author or "").replace("-", "")
+        name_text = slugify(result.name).replace("-", "")
         main_art_slug = slugify(song.artist).replace("-", "")
-        if main_art_slug and main_art_slug in res_text:
+        if main_art_slug and main_art_slug in author_text:
             return 90.0
+        if main_art_slug and main_art_slug in name_text:
+            return 90.0 * TITLE_ONLY_ARTIST_CREDIT
         for artist in song.artists:
             art_slug = slugify(artist).replace("-", "")
-            if len(art_slug) > 2 and art_slug in res_text:
+            if len(art_slug) > 2 and art_slug in author_text:
                 return 80.0
+            if len(art_slug) > 2 and art_slug in name_text:
+                return 80.0 * TITLE_ONLY_ARTIST_CREDIT
         return main_artist_match
 
     song_artists, result_artists = list(map(slugify, song.artists)), list(
@@ -450,12 +574,19 @@ def artists_match_fixup1(song: Song, result: Result, score: float) -> float:
     # with the result's title
     if score <= 70:
         artist_title_match = 0.0
-        result_name = slugify(f"{result.name} {result.author or ''}").replace("-", "")
+        result_author = slugify(
+            " ".join(result.artists) if result.artists else (result.author or "")
+        ).replace("-", "")
+        result_name = slugify(result.name).replace("-", "")
         for artist in song.artists:
             slug_artist = slugify(artist).replace("-", "")
 
-            if slug_artist in result_name:
+            if slug_artist and slug_artist in result_author:
                 artist_title_match += 1.0
+            elif slug_artist and slug_artist in result_name:
+                # Anyone can put the artist in a title; an upload by the
+                # artist's own channel must rank higher
+                artist_title_match += TITLE_ONLY_ARTIST_CREDIT
 
         artist_title_match = (artist_title_match / len(song.artists)) * 100
 
@@ -750,7 +881,9 @@ def order_results(
 
         # Calculate initial artist match value
         debug(song.song_id, result.result_id, f"Initial artists match: {artists_match}")
-        artists_match = artists_match / (2 if len(song.artists) > 1 else 1)
+        # Both parts are 0-100 (for single artist songs calc_artists_match
+        # mirrors the main artist match), so always average them
+        artists_match = artists_match / 2
         debug(song.song_id, result.result_id, f"First artists match: {artists_match}")
 
         # First attempt to fix artist match
@@ -786,8 +919,7 @@ def order_results(
         # Check if result contains forbidden words
         contains_fwords, found_fwords = check_forbidden_words(song, result)
         if contains_fwords:
-            for _ in found_fwords:
-                name_match -= 15
+            name_match -= FORBIDDEN_WORD_PENALTY * len(found_fwords)
 
         debug(
             song.song_id,
@@ -804,9 +936,29 @@ def order_results(
         time_match = calc_time_match(song, result)
         debug(song.song_id, result.result_id, f"Final time match: {time_match}")
 
-        # Boost artist match if the song title matches strongly
-        if name_match >= 70:
+        # A derivative version (cover, AI voice, nightcore, ...) uploaded by
+        # someone who isn't the artist is never the song we want
+        if (
+            contains_fwords
+            and not result.verified
+            and not artist_is_uploader(song, result)
+        ):
+            debug(
+                song.song_id,
+                result.result_id,
+                "Skipping result due to forbidden words and no artist match",
+            )
+            continue
+
+        # OSTs/soundtracks are often uploaded by channels that aren't the
+        # artist; trust the title only when the album name backs it up
+        if name_match >= 70 and album_in_result(song, result):
             artists_match = max(artists_match, 75.0)
+            debug(
+                song.song_id,
+                result.result_id,
+                f"Artists match boosted by album name: {artists_match}",
+            )
 
         # Ignore results with name match lower than 40%
         if name_match < 40:
@@ -826,9 +978,10 @@ def order_results(
             )
             continue
 
-        # Calculate composite match: name_match is primary, artists_match is bonus/weighted
+        # Calculate composite match: name_match is primary, but the artist
+        # still has to count, otherwise any upload with the same title wins
         if name_match >= 70:
-            average_match = (name_match * 0.75) + (artists_match * 0.25)
+            average_match = (name_match * 0.6) + (artists_match * 0.4)
         else:
             average_match = (artists_match + name_match) / 2
         debug(song.song_id, result.result_id, f"Average match: {average_match}")
