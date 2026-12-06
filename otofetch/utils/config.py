@@ -263,9 +263,20 @@ def modernize_settings(options: DownloaderOptions):
     if options.get("output") in ["{artists} - {title}.{output-ext}", "{artist} - {title}.{output-ext}"]:
         options["output"] = "Music/{artists} - {title}.{output-ext}"
 
-    # Migrate old single youtube-music default to robust provider chain
-    if options.get("audio_providers") == ["youtube-music"]:
-        options["audio_providers"] = ["youtube", "youtube-music", "soundcloud"]
+    # Migrate old provider defaults to the current chain. YouTube Music goes
+    # first: it has the official audio tracks, and later providers are only
+    # searched when it finds no good match
+    if options.get("audio_providers") in (
+        ["youtube-music"],
+        ["youtube", "youtube-music", "soundcloud"],
+    ):
+        options["audio_providers"] = ["youtube-music", "youtube", "soundcloud"]
+
+    # Old lyrics default: genius/musixmatch block requests (HTTP 403) and
+    # azlyrics takes ~7 s per song to find nothing, so no lyrics were ever
+    # embedded. Use the synced provider (lrclib & co.) first
+    if options.get("lyrics_providers") == ["genius", "azlyrics", "musixmatch"]:
+        options["lyrics_providers"] = ["synced", "genius", "musixmatch"]
 
 
 class GlobalConfig:
@@ -306,8 +317,8 @@ SPOTIFY_OPTIONS: SpotifyOptions = {
 }
 
 DOWNLOADER_OPTIONS: DownloaderOptions = {
-    "audio_providers": ["youtube", "youtube-music", "soundcloud"],
-    "lyrics_providers": ["genius", "azlyrics", "musixmatch"],
+    "audio_providers": ["youtube-music", "youtube", "soundcloud"],
+    "lyrics_providers": ["synced", "genius", "musixmatch"],
     "genius_token": "alXXDbPZtK1m2RrZ8I4k2Hn8Ahsd0Gh_o076HYvcdlBvmc0ULL1H8Z8xRlew5qaG",
     "playlist_numbering": False,
     "playlist_retain_track_cover": False,

@@ -105,7 +105,12 @@ def parse_main_options(parser: _ArgumentGroup):
         dest="audio_providers",
         nargs="*",
         choices=AUDIO_PROVIDERS,
-        help="The audio provider to use. You can provide more than one for fallback.",
+        help=(
+            "The audio providers to search, in order "
+            "(default: youtube-music youtube soundcloud). "
+            "The next provider is only searched if the previous ones found no "
+            "good match or their downloads failed."
+        ),
     )
 
     # Lyrics provider argument
@@ -115,10 +120,18 @@ def parse_main_options(parser: _ArgumentGroup):
         nargs="*",
         choices=LYRICS_PROVIDERS.keys(),
         help=(
-            "The lyrics provider to use. You can provide more than one for fallback. "
+            "The lyrics providers to try, in order (default: synced genius musixmatch). "
             "Synced lyrics might not work correctly with some music players. "
             "For such cases it's better to use `--generate-lrc` option."
         ),
+    )
+
+    parser.add_argument(
+        "--no-lyrics",
+        dest="lyrics_providers",
+        action="store_const",
+        const=[],
+        help="Don't look up or embed lyrics (same as an empty --lyrics list).",
     )
 
     parser.add_argument(

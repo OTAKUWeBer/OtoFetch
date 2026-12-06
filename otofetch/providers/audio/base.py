@@ -27,6 +27,7 @@ __all__ = [
     "ISRC_REGEX",
     "YTDLLogger",
     "add_views_bonus",
+    "GOOD_MATCH_SCORE",
 ]
 
 logger = logging.getLogger(__name__)
@@ -213,6 +214,27 @@ class AudioProvider:
         ### Returns
         - List of candidate URLs in order of best match.
         """
+
+        return [
+            url
+            for url, _ in self.search_candidates_scored(song, only_verified, limit)
+        ]
+
+    def search_candidates_scored(
+        self, song: Song, only_verified: bool = False, limit: int = 4
+    ) -> List[Tuple[str, float]]:
+        """
+        Search for a song and return top candidate download URLs with their
+        match scores, in priority order.
+
+        ### Arguments
+        - song: The song to search for.
+        - only_verified: Whether to accept only verified results.
+        - limit: Maximum number of candidates to return.
+
+        ### Returns
+        - List of (url, score) tuples in order of best match.
+        """
         # Create initial search query
         search_query = create_song_title(song.name, song.artists).lower()
         if self.search_query:
@@ -222,7 +244,8 @@ class AudioProvider:
 
         logger.debug("[%s] Searching for %s", song.song_id, search_query)
 
-        candidates: List[str] = []
+        # url -> match score, in priority order
+        candidates: Dict[str, float] = {}
         isrc_urls: List[str] = []
 
         # search for song using isrc if it's available
@@ -246,7 +269,7 @@ class AudioProvider:
             )
 
             if len(isrc_results) == 1 and isrc_results[0].verified:
-                candidates.append(isrc_results[0].url)
+                candidates[isrc_results[0].url] = 100.0
 
             elif len(isrc_results) > 0:
                 sorted_isrc_results = order_results(
@@ -257,7 +280,7 @@ class AudioProvider:
                 )
                 for isrc_res, score in best_isrc_results:
                     if score >= 70.0 and isrc_res.url not in candidates:
-                        candidates.append(isrc_res.url)
+                        candidates[isrc_res.url] = score
 
         # Build candidate search queries with smart cleanups and fallbacks
         candidate_queries = [search_query]
@@ -324,8 +347,9 @@ class AudioProvider:
                     (result for result in search_results if result.url in isrc_urls),
                     None,
                 )
+                # (found by ISRC *and* by name, so it's almost surely right)
                 if isrc_result and isrc_result.url not in candidates:
-                    candidates.append(isrc_result.url)
+                    candidates[isrc_result.url] = GOOD_MATCH_SCORE
 
                 if self.filter_results:
                     new_results = order_results(search_results, song, self.search_query)
@@ -342,9 +366,9 @@ class AudioProvider:
             sorted_res = sorted(ranked.items(), key=lambda x: x[1], reverse=True)
             for res, score in sorted_res:
                 if results[res] >= MIN_MATCH_SCORE and res.url not in candidates:
-                    candidates.append(res.url)
+                    candidates[res.url] = results[res]
 
-        return candidates[:limit]
+        return list(candidates.items())[:limit]
 
     def search(self, song: Song, only_verified: bool = False) -> Optional[str]:
         """

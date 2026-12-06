@@ -119,7 +119,9 @@ class ProgressTracker:
     Similar to Rich Progress but without any TUI elements.
     """
 
-    songs: Dict[str, ClientSongDownload] = {}
+    def __init__(self) -> None:
+        # Per instance: a class-level dict would be shared by every tracker
+        self.songs: Dict[str, ClientSongDownload] = {}
 
     def add(self, song: Song):
         """
@@ -451,6 +453,13 @@ class SongTracker:
 
         self.progress = 25
         self.update("Searching for song")
+
+    def notify_getting_lyrics(self) -> None:
+        """
+        Notifies the progress handler that the song is waiting for lyrics.
+        """
+
+        self.update("Getting lyrics")
 
     def notify_getting_meta(self) -> None:
         """

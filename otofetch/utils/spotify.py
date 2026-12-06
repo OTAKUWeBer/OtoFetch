@@ -10,6 +10,8 @@ spotify.Spotify.init(client_id, client_secret)
 
 import json
 import logging
+import threading
+import time
 from typing import Any, Dict, Optional
 
 import requests
@@ -157,11 +159,82 @@ def _init_official_spotify_client(**kwargs) -> _OfficialSpotifyClient:
     return _OfficialSpotifyClient.init(**kwargs)
 
 
+def _cache_spotapi_secret_failures() -> None:
+    """
+    SpotipyFree (through `spotapi`) downloads a TOTP secret from an external
+    server before requests. When that server is slow or down, spotapi falls
+    back to a built-in secret but does not remember the failure, so every
+    request waits on the timeout again (~10 s, about 3 times per song).
+    Remember the fallback for spotapi's normal cache period instead.
+    """
+
+    try:
+        from spotapi import client as spotapi_client  # pylint: disable=import-outside-toplevel
+    except ImportError:
+        return
+
+    original = getattr(spotapi_client, "get_latest_totp_secret", None)
+    fallback = getattr(spotapi_client, "_FALLBACK_SECRET", None)
+    if original is None or fallback is None or getattr(original, "_otofetch", False):
+        return
+
+    def get_latest_totp_secret():
+        secret = original()
+        if secret is fallback:
+            spotapi_client._secret_cache = secret  # pylint: disable=protected-access
+            spotapi_client._cache_expiry = (  # pylint: disable=protected-access
+                time.time() + getattr(spotapi_client, "_CACHE_TTL", 15 * 60)
+            )
+        return secret
+
+    get_latest_totp_secret._otofetch = True  # type: ignore[attr-defined]
+    spotapi_client.get_latest_totp_secret = get_latest_totp_secret
+
+
+_SPOTAPI_HASH_TTL = 30 * 60
+_spotapi_hash_lock = threading.Lock()
+_spotapi_hash_cache: Dict[str, Any] = {"value": None, "expires": 0.0}
+
+
+def _cache_spotapi_hashes() -> None:
+    """
+    SpotipyFree creates a new spotapi client for every call (track, artist,
+    album...), and each new client downloads ~77 Spotify web player JS files
+    (~5 s) to find the GraphQL query hashes. Those don't change during a run,
+    so share them between clients (and threads) for a while.
+    """
+
+    try:
+        from spotapi.client import BaseClient  # pylint: disable=import-outside-toplevel
+    except ImportError:
+        return
+
+    original = getattr(BaseClient, "get_sha256_hash", None)
+    if original is None or getattr(original, "_otofetch", False):
+        return
+
+    def get_sha256_hash(self) -> None:
+        with _spotapi_hash_lock:
+            cached = _spotapi_hash_cache["value"]
+            if cached is not None and time.time() < _spotapi_hash_cache["expires"]:
+                self.raw_hashes = cached
+                return
+
+            original(self)
+            _spotapi_hash_cache["value"] = self.raw_hashes
+            _spotapi_hash_cache["expires"] = time.time() + _SPOTAPI_HASH_TTL
+
+    get_sha256_hash._otofetch = True  # type: ignore[attr-defined]
+    BaseClient.get_sha256_hash = get_sha256_hash
+
+
 def _init_free_spotify_client(**kwargs) -> Any:
     """
     Initialize the default SpotipyFree client.
     """
 
+    _cache_spotapi_secret_failures()
+    _cache_spotapi_hashes()
     return FreeSpotify(**kwargs)
 
 

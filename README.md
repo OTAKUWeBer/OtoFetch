@@ -35,7 +35,7 @@ flowchart TD
     
     J --> K["5. FFmpeg Audio Conversion & Encoding\n(MP3, FLAC, M4A, Opus, OGG, WAV)"]
     
-    L["Lyrics Providers\n(Synced, Genius, Musixmatch, AZLyrics)"] --> M["6. Tagging & Lyrics Embedding\n(Mutagen ID3 / MP4 Tags + .lrc)"]
+    L["Lyrics Providers, fetched in parallel\n(Synced, Genius, Musixmatch)"] --> M["6. Tagging & Lyrics Embedding\n(Mutagen ID3 / MP4 Tags + .lrc)"]
     K --> M
     
     M --> N["✨ Final High-Quality Tagged Audio File"]
@@ -43,7 +43,7 @@ flowchart TD
 
 ### Detailed Pipeline Stages:
 1. **Metadata Extraction**: OtoFetch queries Spotify's catalog to extract precise track metadata: Title, Artists, Album, Release Date, Track/Disc Numbers, Genres, ISRC code, and high-resolution cover art.
-2. **Smart Audio Matching Engine**: Generates optimized search queries and scores candidate tracks against the Spotify metadata using Levenshtein distance, duration tolerance checks, and strict filtering of noise terms (such as *"remix"*, *"bassboosted"*, *"live"*, *"slowed"*, etc.).
+2. **Smart Audio Matching Engine**: Generates optimized search queries and scores candidate tracks against the Spotify metadata (title, artist/uploader, album, duration). Covers, AI/character-voice versions, nightcore, sped up, karaoke, 8D and similar edits are rejected unless uploaded by the artist. Providers are searched in order and the search stops once a good match is found; the next providers are only searched if nothing good was found or every download failed.
 3. **High-Quality Stream Retrieval**: Uses `yt-dlp` to download the original high-bitrate audio stream from the highest-scoring candidate.
 4. **Encoding via FFmpeg**: Transcodes the downloaded stream to your preferred audio container (`mp3`, `flac`, `m4a`, `opus`, `ogg`, `wav`) with custom or maximum bitrate.
 5. **Tagging & Synced Lyrics**: Uses `mutagen` to embed full ID3v2/MP4 tags, album artwork, and time-stamped synced lyrics (`.lrc`).
@@ -156,6 +156,9 @@ otofetch "PLAYLIST_URL" --generate-lrc
 
 # Use 8 parallel download threads for faster downloads
 otofetch "PLAYLIST_URL" --threads 8
+
+# Skip lyrics completely
+otofetch "PLAYLIST_URL" --no-lyrics
 ```
 
 #### Available Output Template Variables:
@@ -169,8 +172,9 @@ otofetch "PLAYLIST_URL" --threads 8
 |---|---|
 | `--format` | Output audio format: `mp3`, `flac`, `m4a`, `opus`, `ogg`, `wav` (default: `mp3`). |
 | `--bitrate` | Bitrate setting: `auto`, `320k`, `256k`, `192k`, `128k`, or variable `0`-`9`. |
-| `--audio` | Ordered audio providers fallback list: `youtube-music`, `youtube`, `soundcloud`, `bandcamp`. |
-| `--lyrics` | Lyrics providers: `synced`, `genius`, `musixmatch`, `azlyrics`. |
+| `--audio` | Audio providers to search, in order (default: `youtube-music youtube soundcloud`; also `bandcamp`, `piped`). Later providers are only searched when needed. |
+| `--lyrics` | Lyrics providers to try, in order (default: `synced genius musixmatch`; also `azlyrics`). |
+| `--no-lyrics` | Don't look up or embed lyrics. |
 | `--generate-lrc` | Generates a standalone `.lrc` file containing synchronized lyrics. |
 | `--m3u` | Generates an `.m3u8` playlist file for the downloaded songs. |
 | `--threads` | Number of simultaneous download threads (default: `4`). |

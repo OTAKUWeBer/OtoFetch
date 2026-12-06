@@ -13,7 +13,17 @@ import time
 import traceback
 from argparse import Namespace
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple, Type, Union
+from typing import (
+    AsyncIterator,
+    Dict,
+    Iterator,
+    List,
+    Optional,
+    Set,
+    Tuple,
+    Type,
+    Union,
+)
 
 from yt_dlp.postprocessor.modify_chapters import ModifyChaptersPP
 from yt_dlp.postprocessor.sponsorblock import SponsorBlockPP
@@ -27,6 +37,7 @@ from otofetch.providers.audio import (
     YouTube,
     YouTubeMusic,
 )
+from otofetch.providers.audio.base import GOOD_MATCH_SCORE
 from otofetch.providers.lyrics import AzLyrics, Genius, LyricsProvider, MusixMatch, Synced
 from otofetch.types.options import DownloaderOptionalOptions, DownloaderOptions
 from otofetch.types.song import Song
@@ -412,33 +423,75 @@ class Downloader:
         async with self.semaphore:
             return await self.async_search_and_download(song)
 
-    def search_candidates(self, song: Song, limit: int = 3) -> List[str]:
+    def candidate_batches(self, song: Song, limit: int = 3) -> Iterator[List[str]]:
         """
-        Search for candidate download URLs across all available providers.
+        Search providers in priority order and yield batches of candidate
+        download URLs, best first.
+
+        Providers are searched until one returns a good match; everything
+        found up to that point is ranked together by match score (provider
+        order breaks ties) and yielded as one batch. The generator is lazy:
+        the remaining providers are only searched if the caller asks for the
+        next batch, i.e. when none of the earlier candidates could be
+        downloaded. So stopping early never loses a usable result.
 
         ### Arguments
         - song: The song to search for.
-        - limit: Maximum number of candidate URLs to collect.
+        - limit: Maximum number of candidates to take from each provider.
 
         ### Returns
-        - list of download URLs in priority order.
+        - generator of lists of download URLs.
         """
-        candidates: List[str] = []
+
+        seen: Set[str] = set()
+        pending: List[Tuple[str, float]] = []
+
         for audio_provider in self.audio_providers:
             try:
-                prov_cands = audio_provider.search_candidates(
+                prov_cands = audio_provider.search_candidates_scored(
                     song, self.settings["only_verified_results"], limit=limit
                 )
-                for cand in prov_cands:
-                    if cand not in candidates:
-                        candidates.append(cand)
             except Exception as e:
                 logger.debug("%s candidate search error for %s: %s", audio_provider.name, song.display_name, e)
+                continue
 
-        if not candidates:
+            for url, score in prov_cands:
+                if url not in seen:
+                    seen.add(url)
+                    pending.append((url, score))
+
+            if any(score >= GOOD_MATCH_SCORE for _, score in prov_cands):
+                logger.debug(
+                    "Good match for %s on %s, other providers are only "
+                    "searched if downloading fails",
+                    song.display_name,
+                    audio_provider.name,
+                )
+                # sorted() is stable, so equal scores keep provider priority
+                yield [url for url, _ in sorted(pending, key=lambda x: -x[1])]
+                pending = []
+
+        if pending:
+            yield [url for url, _ in sorted(pending, key=lambda x: -x[1])]
+
+    def search_candidates(self, song: Song, limit: int = 3) -> List[str]:
+        """
+        Search for candidate download URLs across the available providers.
+
+        ### Arguments
+        - song: The song to search for.
+        - limit: Maximum number of candidates to take from each provider.
+
+        ### Returns
+        - list of download URLs in priority order (the first batch of
+            `candidate_batches`).
+        """
+
+        batch = next(self.candidate_batches(song, limit), None)
+        if not batch:
             raise LookupError(f"No results found for song: {song.display_name}")
 
-        return candidates
+        return batch
 
     def search(self, song: Song) -> str:
         """
@@ -663,9 +716,30 @@ class Downloader:
                             exc,
                         )
 
-            # Find song lyrics and add them to the song object
-            try:
-                lyrics = await loop.run_in_executor(None, self.search_lyrics, song)
+            # Look up lyrics in the background while the song is searched for
+            # and downloaded; they are only needed when embedding metadata
+            lyrics_future = (
+                loop.run_in_executor(None, self.search_lyrics, song)
+                if self.lyrics_providers
+                else None
+            )
+            if lyrics_future is not None:
+                # Mark a failure as handled if we return before awaiting it
+                lyrics_future.add_done_callback(
+                    lambda fut: fut.cancelled() or fut.exception()
+                )
+
+            async def attach_lyrics() -> None:
+                if lyrics_future is None:
+                    return
+                if not lyrics_future.done():
+                    display_progress_tracker.notify_getting_lyrics()
+                try:
+                    lyrics = await lyrics_future
+                except Exception as exc:
+                    logger.debug("Could not search for lyrics: %s", exc)
+                    return
+
                 if lyrics is None:
                     logger.debug(
                         "No lyrics found for %s, lyrics providers: %s",
@@ -676,8 +750,6 @@ class Downloader:
                     )
                 else:
                     song.lyrics = lyrics
-            except Exception as exc:
-                logger.debug("Could not search for lyrics: %s", exc)
 
             # If the file already exists and we want to overwrite the metadata,
             # we can skip the download
@@ -729,6 +801,7 @@ class Downloader:
                     return song, None
 
                 # Update the metadata
+                await attach_lyrics()
                 await loop.run_in_executor(
                     None,
                     lambda: embed_metadata(
@@ -777,18 +850,29 @@ class Downloader:
             )
 
             if song.download_url is not None:
-                candidate_urls = [song.download_url]
+                batches: Iterator[List[str]] = iter([[song.download_url]])
             else:
                 display_progress_tracker.notify_searching()
-                candidate_urls = await loop.run_in_executor(
-                    None, self.search_candidates, song
-                )
+                batches = self.candidate_batches(song)
+
+            async def iter_candidate_urls() -> AsyncIterator[str]:
+                # Each next() may search another provider, so run it off-loop
+                searched = False
+                while True:
+                    batch = await loop.run_in_executor(None, next, batches, None)
+                    if batch is None:
+                        break
+                    if searched:
+                        display_progress_tracker.notify_searching()
+                    searched = True
+                    for url in batch:
+                        yield url
 
             download_info = None
             download_url = None
             last_download_error = None
 
-            for attempt_url in candidate_urls:
+            async for attempt_url in iter_candidate_urls():
                 try:
                     display_progress_tracker.notify_getting_meta()
                     logger.debug("Downloading %s using %s", song.display_name, attempt_url)
@@ -813,6 +897,8 @@ class Downloader:
             if download_info is None:
                 if last_download_error:
                     raise last_download_error
+                if download_url is None and song.download_url is None:
+                    raise LookupError(f"No results found for song: {song.display_name}")
                 raise DownloaderError(
                     f"yt-dlp failed to get metadata for: {song.name} - {song.artist}"
                 )
@@ -947,6 +1033,8 @@ class Downloader:
                     # Delete the files that were created by the post processor
                     for file_to_delete in files_to_delete:
                         Path(file_to_delete).unlink()
+
+            await attach_lyrics()
 
             try:
                 await loop.run_in_executor(

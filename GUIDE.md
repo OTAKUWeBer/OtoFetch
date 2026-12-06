@@ -124,6 +124,13 @@ Embed timed karaoke-style lyrics and create matching `.lrc` files for players li
 otofetch "PLAYLIST_URL" --generate-lrc
 ```
 
+### 🔇 No Lyrics
+Lyrics are looked up while the song downloads, so they rarely slow anything down. If you don't want them at all:
+```bash
+otofetch "PLAYLIST_URL" --no-lyrics
+```
+To make it permanent, set `"lyrics_providers": []` in your `config.json` and run with `--config`.
+
 ### 📋 M3U8 Playlist Generation
 Automatically generate an `.m3u8` playlist file to load all downloaded songs into your favorite media player:
 ```bash
@@ -141,6 +148,13 @@ otofetch "PLAYLIST_URL" --threads 8
 ```
 
 - **`--threads 8`**: Downloads 8 tracks simultaneously in parallel.
+- **`--no-lyrics`**: Skips lyric lookups (they already run in parallel with the download, so the gain is small).
+
+How searching stays fast:
+- Providers are searched in order (default: YouTube Music → YouTube → SoundCloud). Once a provider returns a good match, the rest are skipped, which saves 10–20 s per song.
+- Nothing is lost by stopping early: if all candidates found so far fail to download, OtoFetch continues with the next providers automatically.
+- Results from every provider searched so far are ranked together, so a strong YouTube match beats a weak YouTube Music one.
+- Spotify lookups reuse the web player data between requests instead of re-downloading it every time (about 1 s per call instead of 5–6 s).
 
 ---
 
@@ -186,6 +200,9 @@ otofetch "PLAYLIST_URL" --use-official-api --client-id "YOUR_ID" --client-secret
 
 ### Q: What if a song is missing or gets interrupted halfway?
 **A:** OtoFetch has built-in corruption detection. If a download was interrupted, it automatically detects zero-byte or incomplete files, cleans them up, and re-downloads fresh copies on the next run.
+
+### Q: It downloaded the wrong version (a cover, AI voice, nightcore...)
+**A:** The matcher rejects these unless the artist uploaded them, but a fan re-upload with a plain title can still slip through. Re-run with `--log-level DEBUG` to see the scores, or force the source by passing both links: `otofetch download "YOUTUBE_URL|SPOTIFY_URL"`.
 
 ### Q: How do I update existing local audio files with missing album artwork?
 **A:** Use the `meta` operation:
