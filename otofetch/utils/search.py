@@ -9,6 +9,7 @@ import concurrent.futures
 import json
 import logging
 import re
+import time
 from pathlib import Path
 from typing import Dict, List, Optional
 
@@ -38,6 +39,10 @@ __all__ = [
 ]
 
 logger = logging.getLogger(__name__)
+
+# Attempts per query item (Spotify requests fail transiently now and then)
+QUERY_ATTEMPTS = 2
+QUERY_RETRY_DELAY = 2
 client = None  # pylint: disable=invalid-name
 
 
@@ -136,7 +141,9 @@ def get_simple_songs(
 
     songs: List[Song] = []
     lists: List[SongList] = []
-    for request in query:
+    def process_request(request: str) -> None:
+        """Parse one query item, adding its songs/lists."""
+
         logger.info("Processing query: %s", request)
 
         # Remove /intl-xxx/ from Spotify URLs with regex
@@ -180,7 +187,7 @@ def get_simple_songs(
                     "Could not get metadata for YouTube Music link, skipping: %s",
                     request,
                 )
-                continue
+                return
 
             yt_song = Song.from_search_term(
                 f"{video_details['author']} - {video_details['title']}"
@@ -299,6 +306,30 @@ def get_simple_songs(
                     songs.append(Song.from_dict(track))
         else:
             songs.append(Song.from_search_term(request))
+
+    # One bad or temporarily failing link must not stop the whole run
+    for request in query:
+        for attempt in range(1, QUERY_ATTEMPTS + 1):
+            try:
+                process_request(request)
+                break
+            except QueryError as exc:
+                logger.error("Skipping %s: %s", request, exc)
+                break
+            except Exception as exc:  # pylint: disable=broad-except
+                if attempt < QUERY_ATTEMPTS:
+                    logger.warning(
+                        "Failed to get %s (%s), retrying...", request, exc
+                    )
+                    time.sleep(QUERY_RETRY_DELAY)
+                    continue
+                logger.error(
+                    "Skipping %s after %s attempts: %s: %s",
+                    request,
+                    QUERY_ATTEMPTS,
+                    exc.__class__.__name__,
+                    exc,
+                )
 
     for song_list in lists:
         logger.info(

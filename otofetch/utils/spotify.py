@@ -227,6 +227,29 @@ def _cache_spotapi_hashes() -> None:
     get_sha256_hash._otofetch = True  # type: ignore[attr-defined]
     BaseClient.get_sha256_hash = get_sha256_hash
 
+    original_part_hash = getattr(BaseClient, "part_hash", None)
+    if original_part_hash is None or getattr(original_part_hash, "_otofetch", False):
+        return
+
+    def part_hash(self, name: str) -> str:
+        try:
+            return original_part_hash(self, name)
+        except (IndexError, ValueError):
+            # Spotify deployed a new web player and the cached hashes are
+            # stale: drop the cache and fetch fresh ones once
+            logger.debug("Spotify query hash for %s not found, refreshing", name)
+            with _spotapi_hash_lock:
+                if _spotapi_hash_cache["value"] is self.raw_hashes:
+                    _spotapi_hash_cache["value"] = None
+            original(self)
+            with _spotapi_hash_lock:
+                _spotapi_hash_cache["value"] = self.raw_hashes
+                _spotapi_hash_cache["expires"] = time.time() + _SPOTAPI_HASH_TTL
+            return original_part_hash(self, name)
+
+    part_hash._otofetch = True  # type: ignore[attr-defined]
+    BaseClient.part_hash = part_hash
+
 
 def _init_free_spotify_client(**kwargs) -> Any:
     """

@@ -66,6 +66,9 @@ __all__ = [
     "SPONSOR_BLOCK_CATEGORIES",
 ]
 
+# Max seconds to wait for lyrics once the song itself is ready
+LYRICS_WAIT_TIMEOUT = 30
+
 AUDIO_PROVIDERS: Dict[str, Type[AudioProvider]] = {
     "youtube": YouTube,
     "youtube-music": YouTubeMusic,
@@ -518,7 +521,18 @@ class Downloader:
         """
 
         for lyrics_provider in self.lyrics_providers:
-            lyrics = lyrics_provider.get_lyrics(song.name, song.artists)
+            try:
+                lyrics = lyrics_provider.get_lyrics(song.name, song.artists)
+            except Exception as exc:  # pylint: disable=broad-except
+                # One broken provider must not stop the others
+                logger.debug(
+                    "%s raised while getting lyrics for %s: %s",
+                    lyrics_provider.name,
+                    song.display_name,
+                    exc,
+                )
+                lyrics = None
+
             if lyrics:
                 logger.debug(
                     "Found lyrics for %s on %s", song.display_name, lyrics_provider.name
@@ -735,7 +749,16 @@ class Downloader:
                 if not lyrics_future.done():
                     display_progress_tracker.notify_getting_lyrics()
                 try:
-                    lyrics = await lyrics_future
+                    # Lyrics are optional: never hold up the song for them
+                    lyrics = await asyncio.wait_for(
+                        asyncio.shield(lyrics_future), LYRICS_WAIT_TIMEOUT
+                    )
+                except asyncio.TimeoutError:
+                    logger.debug(
+                        "Lyrics lookup for %s took too long, skipping lyrics",
+                        song.display_name,
+                    )
+                    return
                 except Exception as exc:
                     logger.debug("Could not search for lyrics: %s", exc)
                     return
